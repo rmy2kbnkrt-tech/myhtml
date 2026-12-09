@@ -1,0 +1,630 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>粒子之心</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { height: 100%; }
+
+  body {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+    background: radial-gradient(circle at 50% 46%, #1b0a14 0%, #0b0610 44%, #030207 100%);
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", sans-serif;
+  }
+
+  .stage {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: clamp(16px, 2.6vh, 30px);
+  }
+
+  canvas { display: block; }
+
+  .caption {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+    color: rgba(255, 214, 225, .78);
+    letter-spacing: .42em;
+    text-transform: uppercase;
+    font-size: clamp(11px, 1.4vw, 13px);
+    opacity: 0;
+    transform: translateY(8px);
+    transition: opacity 1.4s ease, transform 1.4s ease;
+    user-select: none;
+    white-space: nowrap;
+  }
+  .caption.show { opacity: 1; transform: translateY(0); }
+  .caption i {
+    display: block;
+    width: clamp(46px, 7vw, 66px);
+    height: 1px;
+    background: linear-gradient(90deg, transparent, rgba(255, 130, 165, .55), transparent);
+  }
+</style>
+</head>
+<body>
+
+  <div class="stage">
+    <canvas id="canvas"></canvas>
+    <div class="caption" id="caption"><span>Particle Heart</span><i></i></div>
+  </div>
+
+<script>
+(function () {
+  'use strict';
+
+  var canvas = document.getElementById('canvas');
+  var ctx = canvas.getContext('2d');
+  var caption = document.getElementById('caption');
+
+  var COUNT = 2800;
+
+  /* 心形隐函数 (x²+y²-1)³ = x²y³ 的包围盒参数 */
+  var X_MAX = 1.1385;
+  var Y_MID = 0.1237;
+  var Y_HALF = 1.1125;
+
+  /* 时间轴（毫秒）：成形跳动 → 破碎 → 汇聚 → 两人走到心中央 */
+  var T_HOLD    = 1000;
+  var T_BURST   = 820;
+  var T_FORM    = 3000;
+  var T_GATHER  = T_HOLD + T_BURST;
+  var T_END     = T_GATHER + T_FORM;
+  var T_WALK    = T_END + 560;
+  var T_WALKDUR = 4400;
+  var T_ARRIVE  = T_WALK + T_WALKDUR;
+
+  var BEAT_KEYS = [
+    [0.00, 1.000],
+    [0.14, 1.160],
+    [0.28, 1.005],
+    [0.40, 1.095],
+    [0.56, 1.000],
+    [0.72, 0.992],
+    [1.00, 1.000]
+  ];
+
+  var W = 0, H = 0, DPR = 1;
+  var cx = 0, cy = 0, halfW = 0, halfH = 0;
+  var particles = [], stars = [], motes = [];
+  var t0 = null, last = 0, burstDone = false, captionShown = false;
+
+  /* ---------- 基础工具 ---------- */
+  function beatAt(now) {
+    var t = (now % 1100) / 1100;
+    for (var i = 0; i < BEAT_KEYS.length - 1; i++) {
+      var a = BEAT_KEYS[i], b = BEAT_KEYS[i + 1];
+      if (t >= a[0] && t <= b[0]) {
+        var k = (t - a[0]) / (b[0] - a[0]);
+        var e = k * k * (3 - 2 * k);
+        return a[1] + (b[1] - a[1]) * e;
+      }
+    }
+    return 1;
+  }
+
+  /* 顶部浅粉 → 中部玫红 → 底部深红 */
+  function colorAt(ny) {
+    var A = [255, 216, 234], B = [255, 92, 132], C = [166, 4, 46];
+    var out = [0, 0, 0], k, i;
+    if (ny >= 0) {
+      k = ny;
+      for (i = 0; i < 3; i++) out[i] = A[i] + (B[i] - A[i]) * (1 - k);
+    } else {
+      k = -ny;
+      for (i = 0; i < 3; i++) out[i] = B[i] + (C[i] - B[i]) * k;
+    }
+    return out;
+  }
+
+  /* ---------- 场景尺寸 ---------- */
+  function resize() {
+    var box = Math.min(window.innerWidth * 0.94, window.innerHeight * 0.8, 720);
+    var size = Math.max(260, Math.floor(box));
+
+    DPR = Math.min(window.devicePixelRatio || 1, 2);
+    W = size; H = size;
+
+    canvas.style.width = size + 'px';
+    canvas.style.height = size + 'px';
+    canvas.width = Math.round(size * DPR);
+    canvas.height = Math.round(size * DPR);
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+
+    cx = W / 2;
+    cy = H / 2;
+    halfW = W * 0.285;
+    halfH = halfW * (Y_HALF / X_MAX);
+
+    build();
+    initBackdrop();
+
+    t0 = null;
+    burstDone = false;
+    captionShown = false;
+    caption.classList.remove('show');
+  }
+
+  /* ---------- 心脏粒子 ---------- */
+  function insideHeart(x, y) {
+    var a = x * x + y * y - 1;
+    return a * a * a - x * x * y * y * y <= 0;
+  }
+
+  function boundaryR(theta) {
+    var lo = 0, hi = 1.7, i, mid;
+    for (i = 0; i < 20; i++) {
+      mid = (lo + hi) / 2;
+      if (insideHeart(Math.cos(theta) * mid, Math.sin(theta) * mid)) lo = mid;
+      else hi = mid;
+    }
+    return lo;
+  }
+
+  function build() {
+    particles = [];
+    for (var i = 0; i < COUNT; i++) {
+      var x = 0, y = 0;
+      var isEdge = Math.random() < 0.52;
+
+      if (isEdge) {
+        var th = Math.random() * Math.PI * 2;
+        var rb = boundaryR(th) * (0.90 + 0.10 * Math.random());
+        x = Math.cos(th) * rb;
+        y = Math.sin(th) * rb;
+      } else {
+        var guard = 0;
+        do {
+          x = -1.16 + Math.random() * 2.32;
+          y = -1.03 + Math.random() * 2.30;
+          guard++;
+        } while (!insideHeart(x, y) && guard < 80);
+      }
+
+      var nX = x / X_MAX;
+      var nY = (y - Y_MID) / Y_HALF;
+
+      particles.push({
+        nx: nX,
+        ny: nY,
+        x: cx + nX * halfW,
+        y: cy - nY * halfH,
+        vx: 0,
+        vy: 0,
+        r: 0.9 + Math.random() * 1.45 + (isEdge ? 0.3 : 0),
+        a: isEdge ? 0.85 + Math.random() * 0.15 : 0.42 + Math.random() * 0.5,
+        col: colorAt(nY),
+        phase: Math.random() * 6.283,
+        fspeed: 0.6 + Math.random() * 1.4,
+        spark: Math.random() < 0.05
+      });
+    }
+  }
+
+  function applyBurst() {
+    burstDone = true;
+    for (var i = 0; i < particles.length; i++) {
+      var p = particles[i];
+      var ang = Math.atan2(p.y - cy, p.x - cx) + (Math.random() - 0.5) * 1.3;
+      var sp = 0.05 + Math.random() * 0.135;
+      p.vx = Math.cos(ang) * sp;
+      p.vy = Math.sin(ang) * sp;
+    }
+  }
+
+  /* ---------- 背景衬托 ---------- */
+  function initBackdrop() {
+    stars = [];
+    motes = [];
+    var i;
+
+    for (i = 0; i < 130; i++) {
+      stars.push({
+        x: Math.random() * W,
+        y: Math.random() * H,
+        r: 0.35 + Math.random() * 1.15,
+        a: 0.06 + Math.random() * 0.28,
+        ph: Math.random() * 6.283,
+        sp: 0.5 + Math.random() * 1.6,
+        vy: -(0.006 + Math.random() * 0.016)
+      });
+    }
+
+    for (i = 0; i < 24; i++) {
+      motes.push({
+        x: Math.random() * W,
+        y: Math.random() * H,
+        r: 1.6 + Math.random() * 2.9,
+        a: 0.04 + Math.random() * 0.09,
+        ph: Math.random() * 6.283,
+        vy: -(0.012 + Math.random() * 0.03),
+        dx: (Math.random() - 0.5) * 0.018
+      });
+    }
+
+    initRain();
+  }
+
+  /* ---------- 背景爱心雨 ---------- */
+  var rains = [];
+  var RAIN_COL = ['255, 128, 170', '255, 98, 142', '255, 188, 212', '242, 112, 164'];
+
+  function initRain() {
+    rains = [];
+    for (var i = 0; i < 52; i++) {
+      rains.push({
+        x: Math.random() * W,
+        y: Math.random() * H,
+        s: 3.2 + Math.random() * 7.6,
+        vy: 0.018 + Math.random() * 0.052,
+        sw: 6 + Math.random() * 15,
+        ph: Math.random() * 6.283,
+        sp: 0.0006 + Math.random() * 0.0013,
+        rot: (Math.random() - 0.5) * 0.5,
+        w: (Math.random() - 0.5) * 0.00042,
+        a: 0.16 + Math.random() * 0.34,
+        col: RAIN_COL[(Math.random() * RAIN_COL.length) | 0]
+      });
+    }
+  }
+
+  function drawMiniHeart(px, py, s, rot, col, alpha) {
+    ctx.save();
+    ctx.translate(px, py);
+    ctx.rotate(rot);
+    ctx.beginPath();
+    ctx.moveTo(0, s * 0.95);
+    ctx.bezierCurveTo(-s * 1.18, s * 0.12, -s * 1.02, -s * 0.72, 0, -s * 0.34);
+    ctx.bezierCurveTo(s * 1.02, -s * 0.72, s * 1.18, s * 0.12, 0, s * 0.95);
+    ctx.fillStyle = 'rgba(' + col + ',' + alpha.toFixed(3) + ')';
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawRain(now, dt, intensity) {
+    if (intensity <= 0.02) return;
+    ctx.globalCompositeOperation = 'lighter';
+    for (var i = 0; i < rains.length; i++) {
+      var r = rains[i];
+      r.y += r.vy * dt;
+      r.rot += r.w * dt;
+      if (r.y > H + 26) {
+        r.y = -22 - Math.random() * H * 0.22;
+        r.x = Math.random() * W;
+      }
+      var px = r.x + Math.sin(now * r.sp + r.ph) * r.sw;
+      if (px < -34 || px > W + 34) continue;
+      drawMiniHeart(px, r.y, r.s, r.rot, r.col, r.a * intensity);
+    }
+    ctx.globalCompositeOperation = 'source-over';
+  }
+
+  var BLOBS = [
+    { x: 0.24, y: 0.28, r: 0.42, c: '168, 44, 122', a: 0.13, sp: 0.00042 },
+    { x: 0.76, y: 0.26, r: 0.40, c: '74, 44, 156', a: 0.12, sp: 0.00035 },
+    { x: 0.50, y: 0.82, r: 0.46, c: '196, 52, 92', a: 0.11, sp: 0.00030 }
+  ];
+
+  function drawBackdrop(now, dt, el) {
+    var i, s, m;
+
+    /* 1. 三团极淡的星云色块，把心衬出来 */
+    for (i = 0; i < BLOBS.length; i++) {
+      var b = BLOBS[i];
+      var pulse = 0.86 + 0.14 * Math.sin(now * b.sp * 6.283 + i);
+      var bx = b.x * W + Math.sin(now * b.sp * 2) * W * 0.02;
+      var by = b.y * H + Math.cos(now * b.sp * 1.6) * H * 0.02;
+      var br = b.r * W;
+      var rg = ctx.createRadialGradient(bx, by, 0, bx, by, br);
+      rg.addColorStop(0, 'rgba(' + b.c + ',' + (b.a * pulse).toFixed(3) + ')');
+      rg.addColorStop(0.6, 'rgba(' + b.c + ',' + (b.a * pulse * 0.35).toFixed(3) + ')');
+      rg.addColorStop(1, 'rgba(' + b.c + ',0)');
+      ctx.fillStyle = rg;
+      ctx.fillRect(bx - br, by - br, br * 2, br * 2);
+    }
+
+    /* 2. 两圈极细的轨道线，缓慢旋转 */
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.lineWidth = 1;
+    ctx.strokeStyle = 'rgba(255, 150, 186, 0.05)';
+    ctx.rotate(now * 0.000058);
+    ctx.beginPath();
+    ctx.ellipse(0, 0, halfW * 1.34, halfH * 1.2, 0, 0, 6.283);
+    ctx.stroke();
+    ctx.strokeStyle = 'rgba(255, 150, 186, 0.032)';
+    ctx.rotate(-now * 0.00011);
+    ctx.beginPath();
+    ctx.ellipse(0, 0, halfW * 1.58, halfH * 1.42, 0, 0, 6.283);
+    ctx.stroke();
+    ctx.restore();
+
+    /* 3. 缓慢上浮的星尘 */
+    for (i = 0; i < stars.length; i++) {
+      s = stars[i];
+      s.y += s.vy * dt;
+      s.x += Math.sin(now * 0.0004 + s.ph) * 0.02 * dt;
+      if (s.y < -6) { s.y = H + 6; s.x = Math.random() * W; }
+      var sa = s.a * (0.55 + 0.45 * Math.sin(now * 0.0011 * s.sp + s.ph));
+      if (sa <= 0.01) continue;
+      ctx.fillStyle = 'rgba(255, 214, 228, ' + sa.toFixed(3) + ')';
+      ctx.beginPath();
+      ctx.arc(s.x, s.y, s.r, 0, 6.283);
+      ctx.fill();
+    }
+
+    /* 4. 大颗粒光尘，更柔 */
+    ctx.globalCompositeOperation = 'lighter';
+    for (i = 0; i < motes.length; i++) {
+      m = motes[i];
+      m.y += m.vy * dt;
+      m.x += m.dx * dt + Math.sin(now * 0.0006 + m.ph) * 0.03 * dt;
+      if (m.y < -12) { m.y = H + 12; m.x = Math.random() * W; }
+      var mg = ctx.createRadialGradient(m.x, m.y, 0, m.x, m.y, m.r * 3);
+      mg.addColorStop(0, 'rgba(255, 170, 200, ' + m.a.toFixed(3) + ')');
+      mg.addColorStop(1, 'rgba(255, 120, 160, 0)');
+      ctx.fillStyle = mg;
+      ctx.beginPath();
+      ctx.arc(m.x, m.y, m.r * 3, 0, 6.283);
+      ctx.fill();
+    }
+    ctx.globalCompositeOperation = 'source-over';
+
+    /* 5. 一场下不停的爱心雨（心成形后逐渐加浓） */
+    var rainIn = Math.min(1, Math.max(0, (el - T_GATHER) / 2600));
+    drawRain(now, dt, rainIn);
+  }
+
+  /* ---------- 心脏光晕与冲击波 ---------- */
+  function drawGlow(beat, extra) {
+    var g2 = Math.min(1, Math.max(0, (beat - 1) / 0.16));
+    var ga = 0.05 + 0.16 * g2 + extra;
+    var gr = Math.max(halfW, halfH) * 1.62;
+    var rg = ctx.createRadialGradient(cx, cy, gr * 0.1, cx, cy, gr);
+    rg.addColorStop(0, 'rgba(255, 58, 106, ' + ga.toFixed(3) + ')');
+    rg.addColorStop(0.5, 'rgba(255, 40, 96, ' + (ga * 0.3).toFixed(3) + ')');
+    rg.addColorStop(1, 'rgba(255, 20, 80, 0)');
+    ctx.fillStyle = rg;
+    ctx.fillRect(0, 0, W, H);
+  }
+
+  function drawShock(el) {
+    var s = (el - T_HOLD) / 820;
+    if (s < 0 || s > 1) return;
+    var rad = (0.16 + s * 0.8) * Math.max(halfW, halfH) * 1.55;
+    ctx.strokeStyle = 'rgba(255, 132, 170, ' + (0.3 * (1 - s)).toFixed(3) + ')';
+    ctx.lineWidth = 0.6 + 1.4 * (1 - s);
+    ctx.beginPath();
+    ctx.arc(cx, cy, rad, 0, 6.283);
+    ctx.stroke();
+  }
+
+  /* ---------- 两个小人 ---------- */
+  function drawFigure(fx, fy, h, ph, alpha) {
+    if (alpha <= 0.01) return;
+
+    var sw = Math.sin(ph);
+    var lift = Math.abs(sw) * h * 0.05;
+    var y0 = fy - lift;
+
+    /* 柔光，避免小人在暗背景里飘着 */
+    var rg = ctx.createRadialGradient(fx, y0 - h * 0.45, 0, fx, y0 - h * 0.45, h * 1.4);
+    rg.addColorStop(0, 'rgba(255, 196, 214, ' + (0.16 * alpha).toFixed(3) + ')');
+    rg.addColorStop(1, 'rgba(255, 150, 185, 0)');
+    ctx.fillStyle = rg;
+    ctx.fillRect(fx - h * 1.5, y0 - h * 1.9, h * 3, h * 3.2);
+
+    ctx.fillStyle = 'rgba(255, 242, 246, ' + alpha.toFixed(3) + ')';
+    ctx.strokeStyle = 'rgba(255, 244, 248, ' + alpha.toFixed(3) + ')';
+    ctx.lineWidth = Math.max(1.4, h * 0.085);
+    ctx.lineCap = 'round';
+
+    /* 头 */
+    ctx.beginPath();
+    ctx.arc(fx, y0 - h * 0.80, h * 0.115, 0, 6.283);
+    ctx.fill();
+
+    /* 身体 */
+    ctx.beginPath();
+    ctx.moveTo(fx - h * 0.10, y0 - h * 0.665);
+    ctx.lineTo(fx + h * 0.10, y0 - h * 0.665);
+    ctx.lineTo(fx + h * 0.055, y0 - h * 0.28);
+    ctx.lineTo(fx - h * 0.055, y0 - h * 0.28);
+    ctx.closePath();
+    ctx.fill();
+
+    /* 腿：静止时自然分开站定，走动时一前一后 */
+    var lx = fx - h * 0.05 + sw * h * 0.09;
+    var rx = fx + h * 0.05 + sw * h * 0.09;
+    var ly = y0 - Math.max(0, sw) * h * 0.035;
+    var ry = y0 - Math.max(0, -sw) * h * 0.035;
+
+    ctx.beginPath();
+    ctx.moveTo(fx - h * 0.025, y0 - h * 0.29);
+    ctx.lineTo(lx, ly);
+    ctx.moveTo(fx + h * 0.025, y0 - h * 0.29);
+    ctx.lineTo(rx, ry);
+    ctx.stroke();
+
+    /* 手臂 */
+    ctx.beginPath();
+    ctx.moveTo(fx - h * 0.095, y0 - h * 0.60);
+    ctx.lineTo(fx - h * 0.165 - sw * h * 0.05, y0 - h * 0.43);
+    ctx.moveTo(fx + h * 0.095, y0 - h * 0.60);
+    ctx.lineTo(fx + h * 0.165 - sw * h * 0.05, y0 - h * 0.43);
+    ctx.stroke();
+  }
+
+  function drawEnding(now, el) {
+    if (el < T_WALK) return;
+
+    var p = Math.min(1, (el - T_WALK) / T_WALKDUR);
+    var e = 0.5 - 0.5 * Math.cos(p * Math.PI);
+
+    var fh = W * 0.052;
+    var startY = cy + halfH + W * 0.205;
+    var endY = cy + halfH * 0.06;
+    var fy = startY + (endY - startY) * e;
+
+    var gapStart = W * 0.034;
+    var gapEnd = W * 0.0125;
+    var gap = gapStart + (gapEnd - gapStart) * e;
+
+    var appear = Math.min(1, (el - T_WALK) / 500);
+
+    /* 走到位前把脚步收住，站定后完全静止 */
+    var settle = Math.min(1, Math.max(0, (p - 0.9) / 0.1));
+    settle = settle * settle * (3 - 2 * settle);
+    var rest = 1 - settle;
+
+    var phA = el * 0.0102 * rest;
+    var phB = (el * 0.0102 + Math.PI * 0.85) * rest;
+
+    drawFigure(cx - gap, fy, fh, phA, appear);
+    drawFigure(cx + gap, fy, fh, phB, appear);
+
+    /* 走进去那一刻，心口透出一点暖光 */
+    var aAt = el - T_ARRIVE;
+    if (aAt >= 0 && aAt < 1100) {
+      var k = 1 - aAt / 1100;
+      var rr = Math.max(halfW, halfH) * (0.9 + 0.5 * (1 - k));
+      var rg = ctx.createRadialGradient(cx, cy, 0, cx, cy, rr);
+      rg.addColorStop(0, 'rgba(255, 206, 214, ' + (0.2 * k).toFixed(3) + ')');
+      rg.addColorStop(1, 'rgba(255, 140, 170, 0)');
+      ctx.globalCompositeOperation = 'lighter';
+      ctx.fillStyle = rg;
+      ctx.fillRect(cx - rr, cy - rr, rr * 2, rr * 2);
+      ctx.globalCompositeOperation = 'source-over';
+    }
+  }
+
+  /* ---------- 主循环 ---------- */
+  function frame(now) {
+    if (t0 === null) { t0 = now; last = now; }
+    var el = now - t0;
+    var dt = now - last;
+    last = now;
+    if (dt <= 0) dt = 16.7;
+    if (dt > 40) dt = 40;
+
+    ctx.clearRect(0, 0, W, H);
+
+    drawBackdrop(now, dt, el);
+
+    var beat = beatAt(now);
+    var extraGlow = 0;
+    if (el >= T_ARRIVE) extraGlow = 0.04;
+
+    drawGlow(beat, extraGlow);
+
+    var scatter = false;
+    var alphaScale = 1;
+    var tau = 85;
+    var rot = 0;
+
+    if (el < T_HOLD) {
+      alphaScale = Math.min(1, el / 340);
+      tau = 12;
+    } else if (el < T_GATHER) {
+      if (!burstDone) applyBurst();
+      scatter = true;
+      alphaScale = 0.92 - 0.34 * ((el - T_HOLD) / (T_GATHER - T_HOLD));
+    } else {
+      var go = Math.min(1, (el - T_GATHER) / (T_END - T_GATHER));
+      tau = 980 * (1 - go) + 90;
+      alphaScale = 0.36 + 0.64 * go;
+      rot = 0.0009 * Math.pow(1 - go, 1.5);
+    }
+
+    var i, p;
+
+    if (scatter) {
+      var fr = Math.pow(0.952, dt / 16.7);
+      for (i = 0; i < particles.length; i++) {
+        p = particles[i];
+        p.x += p.vx * dt;
+        p.y += p.vy * dt;
+        p.vx *= fr;
+        p.vy *= fr;
+      }
+    } else {
+      var k = 1 - Math.exp(-dt / tau);
+      var ca = Math.cos(rot * dt), sa = Math.sin(rot * dt);
+      var wob = 1.2;
+      for (i = 0; i < particles.length; i++) {
+        p = particles[i];
+
+        if (rot > 0.00003) {
+          var ddx = p.x - cx, ddy = p.y - cy;
+          p.x = cx + ddx * ca - ddy * sa;
+          p.y = cy + ddx * sa + ddy * ca;
+        }
+
+        var tx = cx + p.nx * halfW * beat + Math.sin(now * 0.0012 + p.phase) * wob;
+        var ty = cy - p.ny * halfH * beat + Math.cos(now * 0.0010 + p.phase) * wob;
+
+        p.x += (tx - p.x) * k;
+        p.y += (ty - p.y) * k;
+      }
+    }
+
+    if (el >= T_HOLD) drawShock(el);
+
+    /* 光晕层 */
+    ctx.globalCompositeOperation = 'lighter';
+    for (i = 0; i < particles.length; i++) {
+      p = particles[i];
+      if (!p.spark) continue;
+      var tw1 = 0.82 + 0.18 * Math.sin(now * p.fspeed * 0.0012 + p.phase);
+      var a1 = p.a * alphaScale * tw1;
+      if (a1 <= 0.05) continue;
+      ctx.fillStyle = 'rgba(' + (p.col[0] | 0) + ',' + (p.col[1] | 0) + ',' + (p.col[2] | 0) + ',' + (a1 * 0.16).toFixed(3) + ')';
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.r * 3.2, 0, 6.283);
+      ctx.fill();
+    }
+    ctx.globalCompositeOperation = 'source-over';
+
+    /* 主体粒子 */
+    for (i = 0; i < particles.length; i++) {
+      p = particles[i];
+      var tw = 0.82 + 0.18 * Math.sin(now * p.fspeed * 0.0012 + p.phase);
+      var alpha = p.a * alphaScale * tw;
+      if (alpha <= 0.02) continue;
+      ctx.fillStyle = 'rgba(' + (p.col[0] | 0) + ',' + (p.col[1] | 0) + ',' + (p.col[2] | 0) + ',' + Math.min(1, alpha).toFixed(3) + ')';
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.r, 0, 6.283);
+      ctx.fill();
+    }
+
+    drawEnding(now, el);
+
+    if (!captionShown && el > T_END - 120) {
+      captionShown = true;
+      caption.classList.add('show');
+    }
+
+    requestAnimationFrame(frame);
+  }
+
+  var rzTimer = null;
+  window.addEventListener('resize', function () {
+    clearTimeout(rzTimer);
+    rzTimer = setTimeout(resize, 220);
+  });
+
+  resize();
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
